@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
 
 import httpx
@@ -146,8 +147,8 @@ def send_notification_event(
         return
 
 
-def fetch_recovery_user_ids() -> list[str]:
-    """Resolve active recovery-field user_ids via User MS internal API."""
+def _fetch_user_ids_by_role(role_types: list[str]) -> list[str]:
+    """Resolve active user_ids holding one of the given roles via User MS internal API."""
     base = settings.USER_MS_BASE_URL.strip()
     path = settings.USER_MS_INTERNAL_LIST_RECOVERY_IDS_PATH.strip()
     if not base or not path:
@@ -158,8 +159,7 @@ def fetch_recovery_user_ids() -> list[str]:
         headers["X-Internal-Api-Key"] = settings.USER_MS_INTERNAL_API_KEY.strip()
     try:
         with _client() as c:
-            # Only logged-in recovery accounts (agents). Technicians/bays are lookup data without user rows.
-            r = c.post(url, json={"role_types": ["agent"]}, headers=headers)
+            r = c.post(url, json={"role_types": role_types}, headers=headers)
     except httpx.RequestError:
         return []
     if r.status_code >= 400:
@@ -172,6 +172,40 @@ def fetch_recovery_user_ids() -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(x) for x in raw if x]
+
+
+def fetch_recovery_user_ids() -> list[str]:
+    # Only logged-in recovery accounts (agents). Technicians/bays are lookup data without user rows.
+    return _fetch_user_ids_by_role(["agent"])
+
+
+def fetch_admin_user_ids() -> list[str]:
+    return _fetch_user_ids_by_role(["admin", "hub_manager"])
+
+
+def _notify_admins_now(title: str, body: str, data: dict[str, Any] | None, exclude: str | None) -> None:
+    try:
+        for uid in fetch_admin_user_ids():
+            if uid != exclude:
+                send_notification_event(title=title, body=body, user_id=uid, data=data)
+    except Exception:
+        logger.exception("Could not notify admins title=%r", title)
+
+
+def notify_admins(
+    *,
+    title: str,
+    body: str,
+    data: dict[str, Any] | None = None,
+    exclude_user_id: str | None = None,
+) -> None:
+    """Push to every active admin. Runs in the background so the caller's request is not slowed down."""
+    threading.Thread(
+        target=_notify_admins_now,
+        args=(title, body, dict(data or {}), exclude_user_id),
+        name="notify-admins",
+        daemon=True,
+    ).start()
 
 
 def notify_recovery_team(*, title: str, body: str, data: dict[str, Any] | None = None) -> None:

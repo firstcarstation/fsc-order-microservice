@@ -16,6 +16,7 @@ from app.core.exceptions import AppException
 from app.integrations.outbound import (
     assert_vehicle_belongs_to_customer,
     fetch_user_profile,
+    notify_admins,
     notify_recovery_team,
     send_notification_event,
     validate_user_remote,
@@ -91,6 +92,22 @@ except Exception:  # pragma: no cover
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _customer_label(job: Job) -> str:
+    return (getattr(job, "customer_name", None) or "").strip() or "Customer"
+
+
+def _alert_admins(ctx: AuthContext, job: Job, *, title: str, body: str, kind: str) -> None:
+    """Tell admins about something a customer or driver did. Admins' own actions are not echoed back."""
+    if _is_staff(ctx):
+        return
+    notify_admins(
+        title=title,
+        body=body,
+        data={"job_id": job.job_id, "job_number": job.job_number, "kind": kind},
+        exclude_user_id=ctx.user_id,
+    )
 
 
 def _touch_job_milestones(job: Job, new_status: JobStatusEnum) -> None:
@@ -302,6 +319,7 @@ def create_sos_job(
         body=f"{job.job_number} — open the app to claim.",
         data={"job_id": job.job_id, "job_number": job.job_number, "kind": "sos"},
     )
+    _alert_admins(ctx, job, title="New SOS request", body=f"{job.job_number} from {_customer_label(job)}.", kind="sos")
     return {"job_id": job.job_id, "job_number": job.job_number, "status": _status_str(job.status)}
 
 
@@ -390,6 +408,7 @@ def create_service_job(
         body=f"{job.job_number} — open the app to claim.",
         data={"job_id": job.job_id, "job_number": job.job_number, "kind": "service"},
     )
+    _alert_admins(ctx, job, title="New service booking", body=f"{job.job_number} from {_customer_label(job)}.", kind="service")
     send_notification_event(
         title="Service booked",
         body=f"Job {job.job_number} is pending assignment.",
@@ -667,6 +686,9 @@ def set_delivery_location_api(
         )
     )
     db.commit()
+    _alert_admins(
+        ctx, job, title="Delivery location received", body=f"{job.job_number}: {_customer_label(job)} shared a delivery location.", kind="delivery_location"
+    )
     return {"job_id": job.job_id, "delivery_address": job.delivery_address}
 
 
@@ -805,6 +827,13 @@ def update_job_status_api(
     )
     job.updated_at = _now()
     db.commit()
+    _alert_admins(
+        ctx,
+        job,
+        title="Job updated",
+        body=f"{job.job_number}: {_status_str(new_st).replace('_', ' ')}.",
+        kind="status_update",
+    )
     # Best-effort customer ETA updates:
     # - agent_en_route: reuse existing ETA (agent -> pickup)
     # - in_transit_to_garage: compute pickup -> garage ETA (free heuristic)
@@ -1033,6 +1062,7 @@ def start_delivery_api(db: Session, ctx: AuthContext, *, job_id: str) -> dict[st
         )
     except Exception:
         pass
+    _alert_admins(ctx, job, title="Delivery started", body=f"{job.job_number} is on its way to the customer.", kind="delivery_started")
     return {"job_id": job.job_id, "status": _status_str(job.status), "message": "ok"}
 
 
@@ -1091,6 +1121,7 @@ def claim_job_api(
         user_id=ctx.user_id,
         data={"job_id": job.job_id},
     )
+    _alert_admins(ctx, job, title="Job claimed", body=f"{job.job_number} was taken by a driver.", kind="job_claimed")
     return {
         "job_id": job.job_id,
         "job_number": job.job_number,
@@ -1126,6 +1157,14 @@ def cancel_job_api(db: Session, ctx: AuthContext, *, job_id: str, reason: str) -
     job.admin_note = (job.admin_note or "") + f"\nCancelled: {reason}"
     job.updated_at = _now()
     db.commit()
+    _alert_admins(ctx, job, title="Job cancelled", body=f"{job.job_number} was cancelled by {_customer_label(job)}.", kind="cancelled")
+    for uid in {str(u) for u in (job.customer_id, job.agent_id) if u} - {ctx.user_id}:
+        send_notification_event(
+            title="Job cancelled",
+            body=f"{job.job_number} was cancelled.",
+            user_id=uid,
+            data={"job_id": job.job_id, "kind": "cancelled"},
+        )
     return {"message": "Cancelled"}
 
 
@@ -1383,6 +1422,10 @@ def chat_send_api(
             )
     except Exception:
         pass
+    # System messages accompany a status change, which alerts admins itself.
+    if mt != MessageTypeEnum.SYSTEM:
+        who = _customer_label(job) if str(job.customer_id) == ctx.user_id else "Driver"
+        _alert_admins(ctx, job, title=f"New message from {who}", body=f"{job.job_number}: {(body or 'Sent an attachment')[:120]}", kind="chat_message")
 
     return {
         "message_id": msg.message_id,
@@ -1598,6 +1641,8 @@ def issues_respond_api(
         )
 
     db.commit()
+    if updated:
+        _alert_admins(ctx, job, title="Customer replied to repair items", body=f"{job.job_number}: {len(updated)} answered.", kind="issue_responses")
     return {"updated_count": len(updated), "issues": updated}
 
 
@@ -1658,6 +1703,7 @@ def quotation_accept_api(db: Session, ctx: AuthContext, *, job_id: str, customer
         )
     )
     db.commit()
+    _alert_admins(ctx, job, title="Quotation accepted", body=f"{job.job_number}: {_customer_label(job)} accepted the quotation.", kind="quotation_accepted")
     return {"message": "Accepted"}
 
 
